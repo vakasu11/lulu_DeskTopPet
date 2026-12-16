@@ -10,7 +10,7 @@ from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QAction, QBitmap, QColor, QImage, QMovie, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
-from .bubble import BubbleWidget
+from .bubble import BubbleWidget, MoodBadge
 from .contract_dialog import ContractDialog
 from .controller import PetController
 from .focus_records import FocusRecord, FocusRecordStore
@@ -23,8 +23,9 @@ from .games.whack_lulu import WhackLuluWindow
 from .interaction import DragIntentTracker
 from .menu_style import apply_lulu_menu_style
 from .models import PetSettings
+from .mood import Mood, MoodState
 from .motion import DesktopBounds, MotionEngine, MotionFrame, MotionMode
-from .native_window import remove_windows_frame_artifacts
+from .native_window import remove_windows_frame_artifacts, window_ledge
 from .paths import resource_path
 from .settings import SettingsStore
 from .settings_dialog import SettingsDialog
@@ -75,6 +76,11 @@ class PetWindow(QWidget):
         self._press_global = QPoint()
         self._drag_intent = DragIntentTracker()
         self._bubble = BubbleWidget()
+        self._mood_badge = MoodBadge(self)
+        self.mood = MoodState()
+        self._shown_mood = Mood.CALM
+        self._next_roam = time.monotonic() + 8
+        self._check_ledge_at = 0.0
         self._sticker = StickerPopup()
         self._always_on_top = settings.always_on_top
         self._has_been_shown = False
@@ -179,7 +185,7 @@ class PetWindow(QWidget):
         self._update_tick_interval()
 
     def _update_tick_interval(self) -> None:
-        flying = self.motion.mode == MotionMode.FALLING and not self._motion_paused
+        flying = self.motion.mode in (MotionMode.FALLING, MotionMode.ROAM) and not self._motion_paused
         interval = FLIGHT_TICK_MS if flying else NORMAL_TICK_MS
         if self._tick_timer.interval() != interval:
             self._tick_timer.setInterval(interval)
@@ -190,6 +196,7 @@ class PetWindow(QWidget):
         self._say_random_line(force=True)
 
     def trigger_rest(self) -> None:
+        self._mood_badge.hide()
         self._enter_rest_mode()
         self._bubble.show_message("噜噜提醒你休息一下。", self)
 
@@ -203,6 +210,7 @@ class PetWindow(QWidget):
         if self._focus_active:
             return
         self._focus_active = True
+        self._mood_badge.hide()
         self._focus_started_at = time.monotonic()
         self._focus_started_wall_time = datetime.now()
         self._focus_stage_seconds = random.randint(FOCUS_MIN_STAGE_MINUTES, FOCUS_MAX_STAGE_MINUTES) * 60
@@ -297,6 +305,7 @@ class PetWindow(QWidget):
         menu.addAction("休息一下", self.trigger_rest)
         menu.addAction("签订契约", self.sign_contract)
         self.add_character_change_menu(menu)
+        self.add_companion_menu(menu)
         menu.addSeparator()
 
         visible_action = QAction("隐藏" if self.isVisible() else "显示", menu)
@@ -318,6 +327,90 @@ class PetWindow(QWidget):
         menu.addSeparator()
         menu.addAction("退出", QApplication.instance().quit)
         return menu
+
+    def add_companion_menu(self, menu: QMenu) -> None:
+        mood = self.current_mood()
+        care = apply_lulu_menu_style(QMenu(f"心情 · {mood.value}", menu))
+        care.addAction("摸摸头", self._pet_head)
+        care.addAction("喂小橘子", lambda: self._pet_head(treat=True))
+        menu.addMenu(care)
+        roam = apply_lulu_menu_style(QMenu("桌面漫游", menu))
+        auto = roam.addAction("自动漫游")
+        auto.setCheckable(True)
+        auto.setChecked(self.settings.desktop_roaming)
+        auto.triggered.connect(self.set_roaming)
+        go = roam.addAction("现在去逛逛", self.go_explore)
+        go.setEnabled(self._can_explore())
+        menu.addMenu(roam)
+
+    def current_mood(self) -> Mood:
+        if self._resting:
+            return Mood.SLEEPY
+        return self.mood.current(time.monotonic())
+
+    def _pet_head(self, *, treat: bool = False) -> None:
+        now = time.monotonic()
+        if self._resting:
+            self._resting = False
+            self.motion.start(MotionMode.IDLE)
+            self._show_body()
+        self.mood.touch(now, treat=treat)
+        self._next_roam = min(self._next_roam, now + 10)
+        self._show_mood()
+
+    def _show_mood(self) -> None:
+        self._shown_mood = self.current_mood()
+        if self.isVisible() and not self._focus_active:
+            self._bubble.hide()
+            self._mood_badge.show_mood(self._shown_mood)
+
+    def set_roaming(self, enabled: bool) -> None:
+        self.settings = replace(self.settings, desktop_roaming=enabled)
+        if self.settings_store:
+            self.settings_store.save(self.settings)
+        if enabled:
+            self._next_roam = time.monotonic() + 2
+        elif self.motion.mode == MotionMode.ROAM:
+            self.motion.release_drag()
+
+    def _can_explore(self) -> bool:
+        return (
+            self.isVisible() and not self._motion_paused and not self._resting
+            and not self._focus_active and not self._sticker_active
+            and self.motion.mode not in (MotionMode.DRAGGED, MotionMode.FALLING, MotionMode.ROAM)
+        )
+
+    def go_explore(self) -> None:
+        if not self._can_explore():
+            return
+        now = time.monotonic()
+        self.motion.explore(window_ledge(self.screen()))
+        self._check_ledge_at = now + 0.25
+        self._update_tick_interval()
+        self._plan_roam(now)
+
+    def _plan_roam(self, now: float) -> None:
+        delay = {
+            Mood.HAPPY: (14, 22),
+            Mood.CALM: (24, 40),
+            Mood.HURT: (30, 45),
+            Mood.ANGRY: (40, 55),
+            Mood.SLEEPY: (65, 95),
+        }
+        self._next_roam = now + random.uniform(*delay[self.current_mood()])
+
+    def _update_companion(self, now: float) -> None:
+        trip = self.motion.excursion
+        if trip and trip.ledge and now >= self._check_ledge_at:
+            self._check_ledge_at = now + 0.25
+            if window_ledge(self.screen()) != trip.ledge:
+                self.motion.release_drag()
+        if self.motion.mode in (MotionMode.DRAGGED, MotionMode.FALLING):
+            return
+        if self.current_mood() != self._shown_mood:
+            self._show_mood()
+        if self.settings.desktop_roaming and now >= self._next_roam and self._can_explore():
+            self.go_explore()
 
     def add_character_change_menu(self, menu: QMenu) -> QMenu:
         change_menu = apply_lulu_menu_style(QMenu("更换形象", menu))
@@ -421,6 +514,7 @@ class PetWindow(QWidget):
             if self._drag_intent.move(global_pos.x(), global_pos.y()):
                 if not was_dragging:
                     self._resting = False
+                    self._mood_badge.hide()
                     self.controller.start_drag()
                     self.motion.start_drag()
                 self._move_drag(global_pos)
@@ -438,12 +532,18 @@ class PetWindow(QWidget):
             self._drag_intent.release()
             self.motion.release_drag(*velocity)
             self._last_tick = time.monotonic()
+            vx, vy = velocity
+            if vx * vx + vy * vy >= 900 ** 2:
+                self.mood.toss(self._last_tick)
+            self._plan_roam(self._last_tick)
             self._update_tick_interval()
             self.controller.end_drag()
             event.accept()
         elif event.button() == Qt.LeftButton:
             self._drag_intent.release()
             self.controller.handle_click()
+            if not self._sticker_active:
+                self._pet_head()
             event.accept()
 
     def mouseDoubleClickEvent(self, event):  # noqa: N802 - Qt override
@@ -473,6 +573,7 @@ class PetWindow(QWidget):
             self._paint_placeholder(painter)
 
     def closeEvent(self, event):  # noqa: N802 - Qt override
+        self._mood_badge.hide()
         self._bubble.hide()
         self._sticker.hide()
         self._clear_sticker()
@@ -485,11 +586,14 @@ class PetWindow(QWidget):
         self._remove_native_frame_artifacts()
 
     def hideEvent(self, event):  # noqa: N802 - Qt override
+        self._mood_badge.hide()
         self._bubble.hide()
         super().hideEvent(event)
 
     def moveEvent(self, event):  # noqa: N802 - Qt override
         super().moveEvent(event)
+        if self._mood_badge.isVisible():
+            self._mood_badge.follow()
         if hasattr(self._bubble, "follow_anchor"):
             self._bubble.follow_anchor(self)
 
@@ -523,6 +627,7 @@ class PetWindow(QWidget):
         if self._motion_paused:
             self.update()
             return
+        self._update_companion(now)
         self._motion_frame = self.motion.tick(elapsed)
         self.move(self._motion_frame.x, self._motion_frame.y)
         if self._character_key == "rest" and self.motion.mode not in (MotionMode.DRAGGED, MotionMode.FALLING):
@@ -541,9 +646,12 @@ class PetWindow(QWidget):
             self._bubble.hide()
             return
         if force:
+            self._mood_badge.hide()
             line = self.controller.random_line(self.controller.current_action.name)
         else:
-            line = self.controller.next_line(time.monotonic())
+            if self._mood_badge.isVisible() or self._focus_active or self._dragging:
+                return
+            line = self.controller.next_line(time.monotonic(), preferred=self.mood.line(self.current_mood()))
         self._bubble.show_message(line, self)
 
     def _paint_placeholder(self, painter: QPainter) -> None:

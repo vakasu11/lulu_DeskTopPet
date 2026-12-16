@@ -39,12 +39,12 @@ class PetController:
             return self.current_action
         return self.set_action(self.assets.random_action_name(), timestamp)
 
-    def next_line(self, now: float | None = None) -> str:
+    def next_line(self, now: float | None = None, *, preferred: str = "") -> str:
         timestamp = time.monotonic() if now is None else now
         if timestamp - self._last_speech_at < self.speech_interval_seconds:
             return ""
         self._last_speech_at = timestamp
-        return self.format_line(self.assets.random_line(self.current_action.name))
+        return self.format_line(preferred or self.assets.random_line(self.current_action.name))
 
     def random_line(self, action_name: str) -> str:
         return self.format_line(self.assets.random_line(action_name))

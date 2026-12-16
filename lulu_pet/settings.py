@@ -15,6 +15,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "autostart": False,
     "motion_speed_percent": 100,
     "contract_name": "shouting",
+    "desktop_roaming": True,
 }
 
 
@@ -48,6 +49,7 @@ class SettingsStore:
                 220,
             ),
             contract_name=_contract_name(data.get("contract_name")),
+            desktop_roaming=bool(data["desktop_roaming"]),
         )
 
     def save(self, settings: PetSettings) -> None:
@@ -60,6 +62,7 @@ class SettingsStore:
             "autostart": settings.autostart,
             "motion_speed_percent": settings.motion_speed_percent,
             "contract_name": settings.contract_name,
+            "desktop_roaming": settings.desktop_roaming,
         }
         self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 

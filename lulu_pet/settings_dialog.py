@@ -59,4 +59,5 @@ class SettingsDialog(QDialog):
             autostart=current.autostart,
             motion_speed_percent=self.speed.value(),
             contract_name=current.contract_name,
+            desktop_roaming=current.desktop_roaming,
         )

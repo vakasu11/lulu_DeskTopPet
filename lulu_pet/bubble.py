@@ -5,6 +5,63 @@ from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath
 from PySide6.QtWidgets import QLabel, QWidget
 
 from .native_window import remove_windows_frame_artifacts
+from .mood import Mood
+
+
+class MoodBadge(QWidget):
+    STYLES = {
+        Mood.HAPPY: ("♥", "#A5394A", "#FFE6E9"),
+        Mood.HURT: ("☂", "#415D83", "#E2EFFC"),
+        Mood.ANGRY: ("♨", "#9A3820", "#FFE3CE"),
+        Mood.SLEEPY: ("☾", "#625289", "#EDE6FF"),
+        Mood.CALM: ("●", "#466C52", "#E2F4DA"),
+    }
+
+    def __init__(self, anchor: QWidget):
+        super().__init__(anchor, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.mood = Mood.CALM
+        self.setFixedSize(86, 30)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.hide)
+
+    def show_mood(self, mood: Mood) -> None:
+        self.mood = mood
+        self.setAccessibleName(mood.value)
+        self.follow()
+        self.show()
+        self.update()
+        self.timer.start(2100)
+
+    def paintEvent(self, event):
+        symbol, ink, fill = self.STYLES[self.mood]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(QColor(fill))
+        painter.setPen(QColor(ink))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 14, 14)
+        icon = QFont("Segoe UI Symbol")
+        icon.setPixelSize(16)
+        painter.setFont(icon)
+        painter.drawText(QRect(11, 0, 21, 29), Qt.AlignCenter, symbol)
+        label = QFont("Microsoft YaHei UI")
+        label.setPixelSize(13)
+        label.setBold(True)
+        painter.setFont(label)
+        painter.drawText(QRect(33, 0, 39, 29), Qt.AlignCenter, self.mood.value)
+
+    def follow(self) -> None:
+        anchor = self.parentWidget()
+        bounds = anchor.screen().availableGeometry()
+        x = anchor.x() + (anchor.width() - self.width()) // 2
+        y = anchor.y() - self.height() - 5
+        if y < bounds.top():
+            y = anchor.y() + anchor.height() + 5
+        self.move(max(bounds.left(), min(x, bounds.right() + 1 - self.width())),
+                  min(y, bounds.bottom() + 1 - self.height()))
 
 
 class BubbleWidget(QWidget):

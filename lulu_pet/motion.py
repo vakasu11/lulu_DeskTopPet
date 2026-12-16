@@ -17,6 +17,7 @@ class MotionMode(StrEnum):
     SLEEP = "sleep"
     DRAGGED = "dragged"
     FALLING = "falling"
+    ROAM = "roam"
 
 
 def selectable_motion_modes() -> tuple[MotionMode, ...]:
@@ -57,6 +58,18 @@ class MotionFrame:
     rotation_degrees: int = 0
 
 
+@dataclass
+class Excursion:
+    start_x: float
+    start_y: float
+    target_x: float
+    target_y: float
+    duration: float
+    ledge: tuple[int, int, int] | None
+    walk: float
+    elapsed: float = 0.0
+
+
 class MotionEngine:
     # Screen coordinates are logical pixels, with positive y pointing down.
     GRAVITY = 2200.0
@@ -83,8 +96,11 @@ class MotionEngine:
         self.frame_index = 0
         self.ticks_left = 80
         self.velocity_x = self.velocity_y = 0.0
+        self.excursion: Excursion | None = None
 
     def start(self, mode: MotionMode, duration_ticks: int | None = None) -> None:
+        if mode != MotionMode.ROAM:
+            self.excursion = None
         self.mode = mode
         self.ticks_left = duration_ticks if duration_ticks is not None else self._default_duration(mode)
         if mode in (MotionMode.WALK_LEFT, MotionMode.RUN_LEFT, MotionMode.ROLL_LEFT):
@@ -96,6 +112,59 @@ class MotionEngine:
 
     def start_drag(self) -> None:
         self.start(MotionMode.DRAGGED, duration_ticks=0)
+
+    def explore(self, ledge: tuple[int, int, int] | None = None) -> None:
+        """Hop across the work area, or land and take a few steps on a window."""
+        left = self.bounds.left
+        right = max(left, self.bounds.right - self.width)
+        target_y = self.floor_y
+        if ledge:
+            x1, top, x2 = ledge
+            low = max(left, x1)
+            high = min(right, x2 - self.width)
+            if high - low >= 60 and self.bounds.top <= top - self.height < self.floor_y:
+                left, right = low, high
+                target_y = top - self.height
+            else:
+                ledge = None
+
+        direction = 1 if self.x < (left + right) / 2 else -1
+        if ledge:
+            target_x = left if direction > 0 else right
+        else:
+            fraction = random.uniform(0.58, 0.92)
+            target_x = self.x + ((right if direction > 0 else left) - self.x) * fraction
+        self.facing = 1 if target_x >= self.x else -1
+        distance = math.hypot(target_x - self.x, target_y - self.y)
+        duration = max(0.75, min(2.2, distance / 650)) / self.speed_scale
+        self.start(MotionMode.ROAM, 0)
+        walk = direction * min(260, right - left) if ledge else 0
+        self.excursion = Excursion(self.x, self.y, target_x, target_y, duration, ledge, walk)
+
+    def _explore_step(self, elapsed: float) -> None:
+        trip = self.excursion
+        if trip is None:
+            self.release_drag()
+            return
+        trip.elapsed += elapsed
+        t = min(1.0, trip.elapsed / trip.duration)
+        self.x = trip.start_x + (trip.target_x - trip.start_x) * t
+        if trip.ledge:
+            # Ease into the landing, then stroll along the visible part of the sill.
+            self.y = trip.target_y + (trip.start_y - trip.target_y) * (1 - t) ** 2
+            if t < 1:
+                return
+            self.facing = 1 if trip.walk > 0 else -1
+            distance = (trip.elapsed - trip.duration) * 85 * self.speed_scale
+            self.x += self.facing * min(abs(trip.walk), distance)
+            if distance >= abs(trip.walk):
+                self.release_drag(self.facing * 155, -160)
+        else:
+            height = min(self.floor_y - self.bounds.top, self.bounds.height * 0.44)
+            self.y = trip.start_y + (trip.target_y - trip.start_y) * t - 4 * height * t * (1 - t)
+            self.y = self._clamp_y(self.y)
+            if t >= 1:
+                self.release_drag(self.facing * 110, min(1500, 4 * height / trip.duration))
 
     def drag_to(self, x: int, y: int) -> MotionFrame:
         self.x = self._clamp_x(x)
@@ -113,6 +182,9 @@ class MotionEngine:
         self.frame_index += 1
 
         if self.mode == MotionMode.DRAGGED:
+            return self._frame()
+        if self.mode == MotionMode.ROAM:
+            self._explore_step(min(0.1, max(0.0, elapsed)))
             return self._frame()
         if self.mode == MotionMode.FALLING:
             # Keep collision steps small even after a delayed timer event.
@@ -211,5 +283,5 @@ class MotionEngine:
     def _clamp_x(self, value: float) -> float:
         return max(self.bounds.left, min(value, self.bounds.right - self.width))
 
-    def _clamp_y(self, value: int) -> int:
+    def _clamp_y(self, value: float) -> float:
         return max(self.bounds.top, min(value, self.floor_y))

@@ -1,7 +1,44 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+from ctypes import wintypes
+
+
+def window_ledge(screen) -> tuple[int, int, int] | None:
+    """Return the visible top edge of the front app in Qt logical coordinates."""
+    if sys.platform != "win32" or screen is None:
+        return None
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindow.restype = wintypes.HWND
+    handle = user32.GetForegroundWindow()
+    for _ in range(16):
+        if not handle:
+            return None
+        hwnd = wintypes.HWND(handle)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != os.getpid() and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            break
+        handle = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT, skip Lulu and its menus.
+    else:
+        return None
+    if user32.IsZoomed(hwnd):
+        return None
+    rect = wintypes.RECT()
+    # DWMWA_EXTENDED_FRAME_BOUNDS excludes the invisible resize border.
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)):
+        return None
+    origin = screen.geometry().topLeft()
+    ratio = screen.devicePixelRatio()
+    if rect.bottom - rect.top < 100 * ratio:
+        return None
+    left = origin.x() + round((rect.left - origin.x()) / ratio)
+    right = origin.x() + round((rect.right - origin.x()) / ratio)
+    top = origin.y() + round((rect.top - origin.y()) / ratio)
+    return left, top, right
 
 
 def remove_windows_frame_artifacts(hwnd: int) -> None:

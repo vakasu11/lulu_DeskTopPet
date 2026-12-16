@@ -13,6 +13,7 @@ class PetSettings:
     autostart: bool
     motion_speed_percent: int = 100
     contract_name: str = "shouting"
+    desktop_roaming: bool = True
 
 
 @dataclass(frozen=True)
