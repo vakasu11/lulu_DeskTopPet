@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 from enum import StrEnum
@@ -57,6 +58,12 @@ class MotionFrame:
 
 
 class MotionEngine:
+    # Screen coordinates are logical pixels, with positive y pointing down.
+    GRAVITY = 2200.0
+    WALL_BOUNCE = 0.74
+    FLOOR_BOUNCE = 0.42
+    GROUND_FRICTION = 5.5
+
     def __init__(
         self,
         bounds: DesktopBounds,
@@ -69,13 +76,13 @@ class MotionEngine:
         self.width, self.height = size
         self.speed_scale = max(0.4, min(2.2, speed_scale))
         self.x = self._clamp_x(bounds.right - self.width - 80 if x is None else x)
-        self.floor_y = bounds.bottom - self.height
+        self.floor_y = max(bounds.top, bounds.bottom - self.height)
         self.y = self._clamp_y(self.floor_y if y is None else y)
         self.mode = MotionMode.IDLE
         self.facing = -1
         self.frame_index = 0
         self.ticks_left = 80
-        self.velocity_y = 0.0
+        self.velocity_x = self.velocity_y = 0.0
 
     def start(self, mode: MotionMode, duration_ticks: int | None = None) -> None:
         self.mode = mode
@@ -84,32 +91,37 @@ class MotionEngine:
             self.facing = -1
         elif mode in (MotionMode.WALK_RIGHT, MotionMode.RUN_RIGHT, MotionMode.ROLL_RIGHT):
             self.facing = 1
-        if mode == MotionMode.FALLING:
-            self.velocity_y = max(self.velocity_y, 2.0)
+        if mode != MotionMode.FALLING:
+            self.velocity_x = self.velocity_y = 0.0
 
     def start_drag(self) -> None:
-        self.mode = MotionMode.DRAGGED
-        self.ticks_left = 0
-        self.velocity_y = 0.0
+        self.start(MotionMode.DRAGGED, duration_ticks=0)
 
     def drag_to(self, x: int, y: int) -> MotionFrame:
         self.x = self._clamp_x(x)
         self.y = self._clamp_y(y)
         return self._frame()
 
-    def release_drag(self) -> None:
-        if self.y < self.floor_y:
-            self.start(MotionMode.FALLING, duration_ticks=9999)
+    def release_drag(self, vx: float = 0.0, vy: float = 0.0) -> None:
+        if self.y < self.floor_y or vx or vy:
+            self.velocity_x, self.velocity_y = vx, vy
+            self.start(MotionMode.FALLING, duration_ticks=0)
         else:
             self.start(MotionMode.IDLE)
 
-    def tick(self) -> MotionFrame:
+    def tick(self, elapsed: float = 0.055) -> MotionFrame:
         self.frame_index += 1
 
         if self.mode == MotionMode.DRAGGED:
             return self._frame()
         if self.mode == MotionMode.FALLING:
-            self._fall()
+            # Keep collision steps small even after a delayed timer event.
+            elapsed = min(0.1, max(0.0, elapsed))
+            steps = max(1, math.ceil(elapsed * 120))
+            for _ in range(steps):
+                self._fall(elapsed / steps)
+                if self.mode != MotionMode.FALLING:
+                    break
             return self._frame()
 
         self._move_horizontal(self._speed_for(self.mode))
@@ -129,12 +141,31 @@ class MotionEngine:
             self.x = self.bounds.right - self.width
             self.start(self._opposite_mode(), self.ticks_left)
 
-    def _fall(self) -> None:
-        self.velocity_y = min(self.velocity_y + 1.4, 28)
-        self.y = self._clamp_y(round(self.y + self.velocity_y))
-        if self.y >= self.floor_y:
-            self.y = self.floor_y
-            self.velocity_y = 0.0
+    def _fall(self, dt: float) -> None:
+        self.x += self.velocity_x * dt
+        right = max(self.bounds.left, self.bounds.right - self.width)
+        if self.x < self.bounds.left or self.x > right:
+            self.x = self._clamp_x(self.x)
+            self.velocity_x *= -self.WALL_BOUNCE
+
+        self.velocity_y += self.GRAVITY * dt
+        self.y += self.velocity_y * dt
+        if self.y < self.bounds.top:
+            self.y = self.bounds.top
+            self.velocity_y *= -self.WALL_BOUNCE
+        if self.y < self.floor_y:
+            return
+
+        self.y = self.floor_y
+        if self.velocity_y > 190 and self.floor_y > self.bounds.top:
+            self.velocity_y *= -self.FLOOR_BOUNCE
+            self.velocity_x *= 0.82
+            return
+
+        self.velocity_y = 0.0
+        self.velocity_x *= math.exp(-self.GROUND_FRICTION * dt)
+        if abs(self.velocity_x) < 24:
+            self.x = round(self.x)
             self.start(MotionMode.IDLE)
 
     def _choose_next_mode(self) -> None:
@@ -155,7 +186,7 @@ class MotionEngine:
         rotation = 0
         if self.mode in (MotionMode.ROLL_LEFT, MotionMode.ROLL_RIGHT):
             rotation = (self.frame_index * 28 * self.facing) % 360
-        return MotionFrame(self.mode, int(self.x), int(self.y), self.frame_index, self.facing, rotation)
+        return MotionFrame(self.mode, round(self.x), round(self.y), self.frame_index, self.facing, rotation)
 
     def _speed_for(self, mode: MotionMode) -> int:
         if mode in (MotionMode.WALK_LEFT, MotionMode.WALK_RIGHT):
@@ -177,7 +208,7 @@ class MotionEngine:
             return random.randint(45, 90)
         return random.randint(55, 120)
 
-    def _clamp_x(self, value: int) -> int:
+    def _clamp_x(self, value: float) -> float:
         return max(self.bounds.left, min(value, self.bounds.right - self.width))
 
     def _clamp_y(self, value: int) -> int:

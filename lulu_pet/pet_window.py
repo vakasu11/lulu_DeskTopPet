@@ -42,7 +42,8 @@ LOW_QUALITY_STICKER_GIFS = {
 STICKER_PLAYBACK_SPEED_PERCENT = 75
 DEFAULT_CHARACTER_GIF = "lulu_transparent_09.gif"
 SWIMMING_CHARACTER_GIF = "lulu_transparent_01.gif"
-LIFTED_CHARACTER_GIF = "xhs_lulu_01.gif"
+NORMAL_TICK_MS = 55
+FLIGHT_TICK_MS = 16
 PAJAMA_CHARACTER_GIF = "xhs_lulu_02.gif"
 EXTRA_CHARACTER_GIFS = {
     "小鸭噜噜": "640 - 2026-05-14T123937.674.gif",
@@ -72,7 +73,6 @@ class PetWindow(QWidget):
         self.focus_record_store = focus_record_store or FocusRecordStore(resource_path("config", "focus_records.json"))
         self._drag_offset = QPoint()
         self._press_global = QPoint()
-        self._dragging = False
         self._drag_intent = DragIntentTracker()
         self._bubble = BubbleWidget()
         self._sticker = StickerPopup()
@@ -109,7 +109,6 @@ class PetWindow(QWidget):
         self._rest_character_asset = resource_path("assets", "lulu_transparent_gifs", "qq_lulu_04.gif")
         self._default_character_asset = resource_path("assets", "lulu_transparent_gifs", DEFAULT_CHARACTER_GIF)
         self._swimming_character_asset = resource_path("assets", "lulu_transparent_gifs", SWIMMING_CHARACTER_GIF)
-        self._lifted_character_asset = resource_path("assets", "lulu_transparent_gifs", LIFTED_CHARACTER_GIF)
         self._pajama_character_asset = resource_path("assets", "lulu_transparent_gifs", PAJAMA_CHARACTER_GIF)
         self._extra_character_assets = {
             label: resource_path("assets", "lulu_transparent_gifs", filename)
@@ -117,7 +116,6 @@ class PetWindow(QWidget):
         }
         self._character_assets = {
             "body": self._default_character_asset,
-            "lifted": self._lifted_character_asset,
             "rest": self._rest_character_asset,
         }
         self._focus_assets = [
@@ -139,11 +137,12 @@ class PetWindow(QWidget):
         )
         self.move(self.motion.x, self.motion.y)
         self._motion_frame = self.motion.tick()
-        self._apply_character_for_mode(self._motion_frame.mode)
+        self._show_body()
 
         self._tick_timer = QTimer(self)
         self._tick_timer.timeout.connect(self._on_tick)
-        self._tick_timer.start(55)
+        self._tick_timer.start(NORMAL_TICK_MS)
+        self._last_tick = time.monotonic()
 
         self._speech_timer = QTimer(self)
         self._speech_timer.timeout.connect(self._say_random_line)
@@ -164,6 +163,10 @@ class PetWindow(QWidget):
         self.hide() if self.isVisible() else self.show()
 
     @property
+    def _dragging(self) -> bool:
+        return self._drag_intent.dragging
+
+    @property
     def motion_paused(self) -> bool:
         return self._motion_paused
 
@@ -173,6 +176,13 @@ class PetWindow(QWidget):
 
     def set_motion_paused(self, paused: bool) -> None:
         self._motion_paused = paused
+        self._update_tick_interval()
+
+    def _update_tick_interval(self) -> None:
+        flying = self.motion.mode == MotionMode.FALLING and not self._motion_paused
+        interval = FLIGHT_TICK_MS if flying else NORMAL_TICK_MS
+        if self._tick_timer.interval() != interval:
+            self._tick_timer.setInterval(interval)
 
     def trigger_random_action(self) -> None:
         mode = self.motion_random_mode()
@@ -198,7 +208,6 @@ class PetWindow(QWidget):
         self._focus_stage_seconds = random.randint(FOCUS_MIN_STAGE_MINUTES, FOCUS_MAX_STAGE_MINUTES) * 60
         self._focus_stage_index = -1
         self._resting = False
-        self._dragging = False
         self._drag_intent.release()
         self._bubble.hide()
         self._clear_sticker()
@@ -227,8 +236,7 @@ class PetWindow(QWidget):
         self._focus_timer.hide()
         self._focus_stage_index = -1
         self._focus_character_asset = None
-        self._character_key = ""
-        self._apply_character_for_mode(self.motion.mode)
+        self._show_body()
         self._load_sticker(self._focus_finish_asset, duration_ms=FOCUS_STICKER_DURATION_MS, play_once=True)
         self._bubble.show_message(
             f"谢谢你陪本噜噜大王学习 {self._format_focus_duration(focused_seconds)}",
@@ -397,7 +405,6 @@ class PetWindow(QWidget):
         if event.button() == Qt.LeftButton:
             self._press_global = event.globalPosition().toPoint()
             self._drag_offset = self._press_global - self.frameGeometry().topLeft()
-            self._dragging = False
             self._drag_intent.press(self._press_global.x(), self._press_global.y())
             event.accept()
         elif event.button() == Qt.RightButton:
@@ -408,28 +415,30 @@ class PetWindow(QWidget):
         if self._focus_active:
             event.accept()
             return
-        if self._dragging and event.buttons() & Qt.LeftButton:
-            self._move_drag(event.globalPosition().toPoint())
-        elif event.buttons() & Qt.LeftButton:
+        if event.buttons() & Qt.LeftButton:
             global_pos = event.globalPosition().toPoint()
+            was_dragging = self._dragging
             if self._drag_intent.move(global_pos.x(), global_pos.y()):
-                self._leave_rest_mode()
-                self._dragging = True
-                self.controller.start_drag()
-                self.motion.start_drag()
+                if not was_dragging:
+                    self._resting = False
+                    self.controller.start_drag()
+                    self.motion.start_drag()
                 self._move_drag(global_pos)
         event.accept()
 
     def mouseReleaseEvent(self, event):  # noqa: N802 - Qt override
         if self._focus_active and event.button() == Qt.LeftButton:
             self._drag_intent.release()
-            self._dragging = False
             event.accept()
             return
         if event.button() == Qt.LeftButton and self._dragging:
+            pos = event.globalPosition().toPoint()
+            self._move_drag(pos)
+            velocity = self._drag_intent.throw_velocity(pos.x(), pos.y())
             self._drag_intent.release()
-            self._dragging = False
-            self.motion.release_drag()
+            self.motion.release_drag(*velocity)
+            self._last_tick = time.monotonic()
+            self._update_tick_interval()
             self.controller.end_drag()
             event.accept()
         elif event.button() == Qt.LeftButton:
@@ -494,12 +503,16 @@ class PetWindow(QWidget):
         remove_windows_frame_artifacts(int(self.winId()))
 
     def _on_tick(self) -> None:
+        now = time.monotonic()
+        elapsed = now - self._last_tick
+        self._last_tick = now
+        self._update_tick_interval()
         if self._focus_active:
             self._update_focus_stage()
             self._focus_timer.set_elapsed(self._focus_elapsed_seconds())
             self.update()
             return
-        if self._sticker_active:
+        if self._sticker_active and self.motion.mode != MotionMode.FALLING:
             if self._sticker_movie:
                 self._sticker_movie.jumpToNextFrame()
             self.update()
@@ -510,9 +523,10 @@ class PetWindow(QWidget):
         if self._motion_paused:
             self.update()
             return
-        self._motion_frame = self.motion.tick()
+        self._motion_frame = self.motion.tick(elapsed)
         self.move(self._motion_frame.x, self._motion_frame.y)
-        self._apply_character_for_mode(self._motion_frame.mode)
+        if self._character_key == "rest" and self.motion.mode not in (MotionMode.DRAGGED, MotionMode.FALLING):
+            self._show_body()
         self.update()
 
     def _move_drag(self, global_pos: QPoint) -> None:
@@ -520,7 +534,6 @@ class PetWindow(QWidget):
         frame = self.motion.drag_to(target.x(), target.y())
         self._motion_frame = frame
         self.move(frame.x, frame.y)
-        self._apply_character_for_mode(frame.mode)
         self.update()
 
     def _say_random_line(self, force: bool = False) -> None:
@@ -574,17 +587,9 @@ class PetWindow(QWidget):
         target_h = int(source_h * scale)
         return QRect((self.width() - target_w) // 2, self.height() - target_h, target_w, target_h)
 
-    def _apply_character_for_mode(self, mode: MotionMode) -> None:
-        key = self._character_key_for_mode(mode)
-        if key == self._character_key:
-            return
-        self._character_key = key
-        self._load_character(self._character_assets[key])
-
-    def _character_key_for_mode(self, mode: MotionMode) -> str:
-        if mode in (MotionMode.DRAGGED, MotionMode.FALLING):
-            return "lifted"
-        return "body"
+    def _show_body(self) -> None:
+        self._character_key = "body"
+        self._load_character(self._character_assets["body"])
 
     def _load_character(self, path: Path) -> None:
         if self._movie:
@@ -606,8 +611,7 @@ class PetWindow(QWidget):
         self._character_assets["body"] = path
         self._resting = False
         self._clear_sticker()
-        self._character_key = ""
-        self._apply_character_for_mode(self.motion.mode)
+        self._show_body()
         self.update()
 
     def _set_character_frame(self, movie: QMovie) -> None:
@@ -668,13 +672,6 @@ class PetWindow(QWidget):
         self._character_key = "rest"
         self._load_character(self._rest_character_asset)
         self.update()
-
-    def _leave_rest_mode(self) -> None:
-        if not self._resting:
-            return
-        self._resting = False
-        self._character_key = ""
-        self._apply_character_for_mode(self.motion.mode)
 
     def _set_sticker_frame(self, movie: QMovie) -> None:
         self._sticker_pixmap = movie.currentPixmap()

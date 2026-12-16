@@ -56,6 +56,48 @@ class MotionEngineTests(unittest.TestCase):
 
         self.assertEqual(before, MotionMode.WALK_LEFT)
 
+    def test_throw_bounces_off_both_walls_and_ceiling(self):
+        for x, vx in [(-795, -950), (-185, 950)]:
+            with self.subTest(x=x):
+                engine = MotionEngine(DesktopBounds(-800, 40, 800, 600), (180, 150))
+                engine.start_drag()
+                engine.drag_to(x, 45)
+                engine.release_drag(vx, -900)
+                frame = engine.tick(0.03)
+                self.assertTrue(-800 <= frame.x <= -180)
+                self.assertGreater(frame.y, 40)
+                self.assertLess(engine.velocity_x * vx, 0)
+                self.assertLess(abs(engine.velocity_x), abs(vx))
+                self.assertGreater(engine.velocity_y, 0)
+
+    def test_thrown_pet_bounces_then_comes_to_rest(self):
+        engine = MotionEngine(DesktopBounds(0, 0, 800, 600), (180, 150))
+        engine.start_drag()
+        engine.drag_to(300, 240)
+        engine.release_drag(1650, 400)
+        bounced = False
+        for _ in range(250):
+            frame = engine.tick(0.016)
+            self.assertTrue(0 <= frame.x <= 620 and 0 <= frame.y <= 450)
+            bounced |= engine.velocity_y < 0
+            if frame.mode == MotionMode.IDLE:
+                break
+        self.assertTrue(bounced)
+        self.assertEqual((frame.mode, frame.y), (MotionMode.IDLE, 450))
+        self.assertEqual((engine.velocity_x, engine.velocity_y), (0, 0))
+
+    def test_regrabbing_cancels_inertia_even_when_thrown_from_floor(self):
+        engine = MotionEngine(DesktopBounds(0, 0, 800, 600), (180, 150))
+        engine.start_drag()
+        engine.drag_to(300, 450)
+        engine.release_drag(800, -1200)
+        self.assertLess(engine.tick().y, 450)
+        engine.start_drag()
+        engine.drag_to(210, 170)
+        engine.release_drag()
+        self.assertEqual(engine.tick().x, 210)
+        self.assertGreater(engine.velocity_y, 0)
+
     def test_selectable_motion_modes_do_not_include_roll(self):
         modes = selectable_motion_modes()
 
